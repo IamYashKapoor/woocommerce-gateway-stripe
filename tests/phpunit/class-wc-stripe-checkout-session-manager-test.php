@@ -1218,7 +1218,11 @@ class WC_Stripe_Checkout_Session_Manager_Test extends WP_UnitTestCase {
 		$this->assertSame( 'error', $record['status'] );
 	}
 
-	public function test_classic_fragment_reports_an_empty_cart_before_calling_stripe(): void {
+	/**
+	 * An empty cart is a normal checkout state, so the classic fragment filter must not treat
+	 * WooCommerce's own empty-cart response as a synchronization failure.
+	 */
+	public function test_classic_fragment_skips_synchronization_for_an_empty_cart(): void {
 		$product = WC_Helper_Product::create_simple_product( true, [ 'regular_price' => 25 ] );
 		WC()->cart->add_to_cart( $product->get_id(), 1 );
 		WC()->cart->calculate_totals();
@@ -1248,24 +1252,144 @@ class WC_Stripe_Checkout_Session_Manager_Test extends WP_UnitTestCase {
 		};
 		add_filter( 'pre_http_request', $mock_request, 10, 3 );
 
+		// What WC_AJAX::update_order_review_expired() sends for an emptied cart.
+		$expired_fragments = [ 'form.woocommerce-checkout' => '<div class="woocommerce-error">Sorry, your session has expired.</div>' ];
+
+		$original_logger = WC_Stripe_Logger::$logger;
+
 		try {
-			$lifecycle = new WC_Stripe_Checkout_Session_Lifecycle();
-			$lifecycle->add_classic_fragment( [] );
+			$lifecycle       = new WC_Stripe_Checkout_Session_Lifecycle();
+			$first_fragments = $lifecycle->add_classic_fragment( [] );
 
 			WC()->cart->empty_cart();
-			$fragments = $lifecycle->add_classic_fragment( [] );
+
+			$silent_logger = $this->createMock( WC_Logger::class );
+			$silent_logger->expects( $this->never() )->method( 'error' );
+			WC_Stripe_Logger::$logger = $silent_logger;
+
+			$fragments = $lifecycle->add_classic_fragment( $expired_fragments );
 		} finally {
+			WC_Stripe_Logger::$logger = $original_logger;
 			remove_filter( 'pre_http_request', $mock_request, 10 );
 			$restore();
 		}
 
-		$this->assertSame( 1, $request_count, 'Only initial call should call Stripe; an empty cart should not call Stripe.' );
+		$this->assertSame( 1, $request_count, 'Only the initial call should reach Stripe; an empty cart should not.' );
+
+		$first_data = json_decode( $this->get_fragment_session_data( $first_fragments['#wc-stripe-checkout-session-data'] ), true );
+		$this->assertSame( 'success', $first_data['status'] );
+		$this->assertSame( $session_id, $first_data['session_id'] );
+
+		// WooCommerce's own fragments survive, and the session fragment carries the unchanged session.
+		$this->assertSame( $expired_fragments['form.woocommerce-checkout'], $fragments['form.woocommerce-checkout'] );
+		$data = json_decode( $this->get_fragment_session_data( $fragments['#wc-stripe-checkout-session-data'] ), true );
+		$this->assertSame( $first_data, $data );
+
+		// The stored session is left alone, so nothing is marked failed.
+		$record = WC()->session->get( 'wc_stripe_checkout_session' );
+		$this->assertSame( 'success', $record['status'] );
+		$this->assertSame( $session_id, $record['session_id'] );
+	}
+
+	/**
+	 * A failed synchronization keeps the last usable session identifiers in the fragment.
+	 */
+	public function test_classic_fragment_keeps_the_session_identifiers_when_synchronization_fails(): void {
+		$product = WC_Helper_Product::create_simple_product( true, [ 'regular_price' => 25 ] );
+		WC()->cart->add_to_cart( $product->get_id(), 1 );
+		WC()->cart->calculate_totals();
+
+		$restore = $this->enable_adaptive_pricing();
+		WC()->session->set(
+			'wc_stripe_checkout_session',
+			[
+				'session_id'    => 'cs_test_retained',
+				'client_secret' => 'cs_test_retained_secret',
+				'revision'      => 'rev_retained',
+				'status'        => 'success',
+			]
+		);
+
+		$error           = new Exception( 'Stripe is unavailable.' );
+		$original_logger = WC_Stripe_Logger::$logger;
+		// The failure is logged by design here; keep it out of the real log.
+		WC_Stripe_Logger::$logger = $this->createMock( WC_Logger::class );
+
+		try {
+			$lifecycle = new WC_Stripe_Checkout_Session_Lifecycle( $this->get_manager_with_failing_synchronize( $error ) );
+			$fragments = $lifecycle->add_classic_fragment( [] );
+		} finally {
+			WC_Stripe_Logger::$logger = $original_logger;
+			$restore();
+		}
 
 		$data = json_decode( $this->get_fragment_session_data( $fragments['#wc-stripe-checkout-session-data'] ), true );
 		$this->assertSame( 'error', $data['status'] );
-		$this->assertSame( 'Your cart is currently empty.', $data['message'] );
+		$this->assertSame( 'cs_test_retained', $data['session_id'] );
+		$this->assertSame( 'cs_test_retained_secret', $data['client_secret'] );
+	}
 
-		$this->assertSame( $session_id, $data['session_id'] );
+	/**
+	 * The Store API cart response reaches the same empty cart and must skip for the same reason.
+	 */
+	public function test_store_api_data_skips_synchronization_for_an_empty_cart(): void {
+		$product = WC_Helper_Product::create_simple_product( true, [ 'regular_price' => 25 ] );
+		WC()->cart->add_to_cart( $product->get_id(), 1 );
+		WC()->cart->calculate_totals();
+
+		$restore       = $this->enable_adaptive_pricing();
+		$session_id    = 'cs_test_store_api_emptied_cart';
+		$request_count = 0;
+		$mock_request  = static function ( $return_value, $parsed_args, $url ) use ( &$request_count, $session_id ) {
+			if ( ! str_starts_with( $url, 'https://api.stripe.com/v1/checkout/sessions' ) ) {
+				return $return_value;
+			}
+
+			++$request_count;
+			return [
+				'response' => [
+					'code'    => 200,
+					'message' => 'OK',
+				],
+				'headers'  => [ 'Content-Type' => 'application/json' ],
+				'body'     => wp_json_encode(
+					(object) [
+						'id'            => $session_id,
+						'client_secret' => 'cs_test_store_api_emptied_cart_secret',
+					]
+				),
+			];
+		};
+		add_filter( 'pre_http_request', $mock_request, 10, 3 );
+
+		$original_logger = WC_Stripe_Logger::$logger;
+
+		try {
+			WC_Stripe_Checkout_Session_Lifecycle::request_store_api_sync( [ 'action' => 'sync' ] );
+			$created = WC_Stripe_Checkout_Session_Lifecycle::get_store_api_data();
+
+			WC()->cart->empty_cart();
+
+			$silent_logger = $this->createMock( WC_Logger::class );
+			$silent_logger->expects( $this->never() )->method( 'error' );
+			WC_Stripe_Logger::$logger = $silent_logger;
+
+			$data = WC_Stripe_Checkout_Session_Lifecycle::get_store_api_data();
+		} finally {
+			WC_Stripe_Logger::$logger = $original_logger;
+			remove_filter( 'pre_http_request', $mock_request, 10 );
+			$restore();
+		}
+
+		$this->assertSame( 1, $request_count, 'Only the initial call should reach Stripe; an empty cart should not.' );
+		$this->assertSame( 'success', $created['status'] );
+		$this->assertSame( $session_id, $created['session_id'] );
+
+		// Same payload, same revision: an empty cart mints no new revision for the client to chase.
+		$this->assertSame( $created, $data );
+
+		$record = WC()->session->get( 'wc_stripe_checkout_session' );
+		$this->assertSame( 'success', $record['status'] );
 	}
 
 	public function test_store_api_data_stays_uninitialized_until_sync_is_requested(): void {
@@ -1545,6 +1669,10 @@ class WC_Stripe_Checkout_Session_Manager_Test extends WP_UnitTestCase {
 	 * @param string|null $expected_public_message Expected shopper-facing message, or null for the generic runtime error message.
 	 */
 	public function test_classic_fragment_handles_errors( Throwable $error, ?string $expected_public_message ): void {
+		$product = WC_Helper_Product::create_simple_product( true, [ 'regular_price' => 25 ] );
+		WC()->cart->add_to_cart( $product->get_id(), 1 );
+		WC()->cart->calculate_totals();
+
 		$expected_message = $expected_public_message ?? WC_Stripe_Checkout_Session_Manager::get_runtime_error_message();
 		$restore          = $this->enable_adaptive_pricing();
 
@@ -1583,6 +1711,10 @@ class WC_Stripe_Checkout_Session_Manager_Test extends WP_UnitTestCase {
 	 * @param string|null $expected_public_message Expected shopper-facing message, or null for the generic runtime error message.
 	 */
 	public function test_store_api_data_handles_errors( Throwable $error, ?string $expected_public_message ): void {
+		$product = WC_Helper_Product::create_simple_product( true, [ 'regular_price' => 25 ] );
+		WC()->cart->add_to_cart( $product->get_id(), 1 );
+		WC()->cart->calculate_totals();
+
 		$expected_message = $expected_public_message ?? WC_Stripe_Checkout_Session_Manager::get_runtime_error_message();
 		$restore          = $this->enable_adaptive_pricing();
 		$this->set_store_api_sync_requested( true );

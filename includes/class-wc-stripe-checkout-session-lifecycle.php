@@ -107,6 +107,14 @@ class WC_Stripe_Checkout_Session_Lifecycle {
 			return $fragments;
 		}
 
+		// WooCommerce applies this filter to its own empty-cart response as well, where there is
+		// nothing to synchronize. Embed the session unchanged rather than synchronize it, so the
+		// fragment keeps the shape every other response gives it.
+		if ( $this->manager->is_cart_empty() ) {
+			$fragments[ self::CLASSIC_FRAGMENT_SELECTOR ] = $this->get_classic_fragment_html( $this->manager->get_current_data() );
+			return $fragments;
+		}
+
 		try {
 			$data = $this->manager->synchronize();
 		} catch ( Throwable $e ) {
@@ -179,6 +187,12 @@ class WC_Stripe_Checkout_Session_Lifecycle {
 
 		if ( ! self::is_adaptive_pricing_enabled() ) {
 			return $manager->mark_failed( WC_Stripe_Checkout_Session_Manager::get_runtime_error_message() );
+		}
+
+		// An empty Cart response has nothing to synchronize. Answering with the current data leaves
+		// the revision alone, so the client is not handed one to chase.
+		if ( $manager->is_cart_empty() ) {
+			return $current;
 		}
 
 		try {

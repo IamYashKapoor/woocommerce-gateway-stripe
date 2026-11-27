@@ -1,0 +1,4 @@
+Significance: patch
+Type: fix
+
+Stop logging a Checkout Session synchronization error when the cart is empty

@@ -309,6 +309,22 @@ class WC_Stripe_Checkout_Session_Manager {
 	}
 
 	/**
+	 * Whether there is a session and a cart, and that cart is empty.
+	 *
+	 * An empty cart is a normal checkout state, so callers on WooCommerce's own cart responses use
+	 * this to skip synchronization rather than let validate_cart() raise a failure they would then
+	 * log and store. A missing cart or session is a different, broken state and is deliberately not
+	 * covered here, so it still reaches validate_cart() and is still reported.
+	 *
+	 * @since x.x.x
+	 *
+	 * @return bool
+	 */
+	public function is_cart_empty(): bool {
+		return WC()->session && WC()->cart && WC()->cart->is_empty();
+	}
+
+	/**
 	 * Record a synchronization failure while retaining the last usable session identifiers.
 	 *
 	 * @param string $message Failure message.
